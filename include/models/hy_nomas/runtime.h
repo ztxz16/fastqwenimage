@@ -176,6 +176,7 @@ private:
     void *blas_ = nullptr;
     int device_;
     bool nativeBfloat16_ = false;
+    bool halfPrefill_ = false;
     DType dtype_;
     Numerics numerics_;
     bool tuneLinear_ = false;

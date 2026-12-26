@@ -3,6 +3,7 @@
 // it does not install or link another attention runtime.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include "half_scale.cuh"
 #ifdef FASTLLM_SHARED_DENSE_PREFILL
 #include "devices/cuda/fastllm-dense-prefill.cuh"
 #endif
@@ -24,6 +25,20 @@ struct BF16Attention : flashinfer::DefaultAttention<false, false, false, false> 
 };
 static_assert(!flashinfer::prefill_fp32_softmax_sum<flashinfer::DefaultAttention<false,false,false,false>>::value,
               "HY-Nomas must not change the default attention accumulation");
+// A half-precision prefill tile can use m16n8k8 starting with SM75.
+// Reapply both BF16 input exponents before masking: scaling the softmax
+// temperature instead would also rescale the finite padding sentinel.
+struct ScaledParams : Params<half> { const unsigned *peaks; };
+struct ScaledAttention : BF16Attention {
+    float factor;
+    __host__ __device__ ScaledAttention(const ScaledParams &p, unsigned batch, uint8_t *smem)
+        : BF16Attention(p, batch, smem), factor(1.f) {
+#ifdef __CUDA_ARCH__
+        factor = ldexpf(1.f, halfExponent(p.peaks[0]) + halfExponent(p.peaks[1]));
+#endif
+    }
+    REGISTER_LOGITS_TRANSFORM(p, logits, b, qi, ki, qh, kh, { return logits * factor; })
+};
 template<class Attention> struct LocalAttention : Attention {
     template<class P> __host__ __device__ LocalAttention(const P &p, unsigned batch, uint8_t *smem)
         : Attention(p, batch, smem) {}
@@ -69,6 +84,18 @@ template<class T,int D,bool FP32Sum,bool Batched=false> cudaError_t dispatchAtte
     }
 }
 } // namespace
+cudaError_t denseHalfPrefill(const void *q, const void *k, const void *v, void *out, int rows,
+                             int keys, int heads, float scale, const unsigned *peaks, cudaStream_t stream) {
+    using namespace flashinfer;
+    ScaledParams p{};
+    const int stride = heads * 128;
+    static_cast<Base<half> &>(p) = Base<half>((half*)q, (half*)k, (half*)v, nullptr, (half*)out,
+        nullptr, nullptr, heads, heads, rows, keys, stride, 128, stride, 128, 128, -1, 0, scale, 1, 10000);
+    p.peaks = peaks;
+    p.batch_size = 1;
+    return SinglePrefillWithKVCacheDispatched<128,128,PosEncodingMode::kNone,false,
+        MaskMode::kNone,ScaledAttention,ScaledParams,false>(p, nullptr, stream);
+}
 cudaError_t fusedAttention(const void *q,const void *k,const void *v,void *out,
                            int queries,int keys,int heads,int kvHeads,int dim,bool fp16,bool causal,
                            int tile,int height,int width,float scoreScale,bool fp32Sum,cudaStream_t stream,int qStride,int kvStride,int batch) {

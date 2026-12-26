@@ -75,6 +75,32 @@ static void packed(Runtime &rt) {
     for (size_t i = 0; i < out.size(); ++i) close(out[i], float(i / (tokens * dim) + 1), .008f);
 }
 
+// The first shape exercises uneven head tiles on SM70. The second uses
+// scaled FP16 prefill on SM75, including a partial final block of keys.
+// Negative scores catch mask sentinels that were scaled along with QK.
+static void longAttention(Runtime &rt, int rows, int keys, int heads, int dim) {
+    int width = heads * dim;
+    std::vector<float> q(rows * width, std::ldexp(1.f, 20));
+    std::vector<float> k(keys * width), v(k.size());
+    double num = 0, den = 0;
+    for (int j = 0; j < keys; ++j) {
+        const int level = j % 5;
+        std::fill_n(k.data() + j * width, width, std::ldexp(float(level - 8), -20));
+        for (int h = 0; h < heads; ++h)
+            std::fill_n(v.data() + j * width + h * dim, dim, std::ldexp(float(h + level + 1), 17));
+        const double weight = std::exp((level - 8) * std::sqrt(double(dim)));
+        den += weight;
+        num += weight * (level + 1);
+    }
+    auto a = rt.upload(q.data(), rows, width), b = rt.upload(k.data(), keys, width);
+    auto c = rt.upload(v.data(), keys, width);
+    auto out = rt.download(rt.attention(a, b, c, heads));
+    for (int i = 0; i < rows * width; ++i) {
+        float expected = float((i / dim) % heads + num / den);
+        close(std::ldexp(out[i], -17), expected, expected * .006f);
+    }
+}
+
 int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count) return 77;
@@ -88,6 +114,8 @@ int main() {
 #endif
     std::cout << (rt.nativeBfloat16() ? "BF16" : "scaled FP16") << " GEMM and attention\n";
     linear(rt);
+    longAttention(rt, 129, 4097, 33, 16);
+    longAttention(rt, 513, 531, 2, 128);
     packed(rt);
     attention(rt, 64, true, false, false);
     attention(rt, 72, false, false, false);

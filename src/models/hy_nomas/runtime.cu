@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include "half_scale.cuh"
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <algorithm>
@@ -24,6 +25,8 @@
 #endif
 
 namespace fastllm { namespace nomas {
+cudaError_t denseHalfPrefill(const void *, const void *, const void *, void *, int, int, int, float,
+                             const unsigned *, cudaStream_t);
 cudaError_t fusedAttention(const void *,const void *,const void *,void *,int,int,int,int,int,bool,bool,int,int,int,float,bool,cudaStream_t,int=0,int=0,int=1);
 namespace {
 using B = __nv_bfloat16;
@@ -338,7 +341,6 @@ template<class T> __global__ void ropeKernel(const T *x, T *y, const float *cs, 
         y[i]=cast<T>(f(x[i])*cs[p]+r*sn[p]);
     }
 }
-__device__ int halfExponent(unsigned peak);
 template<bool Scaled = false>
 __global__ void softmax(float *s, const uint8_t *mask, int n, int queryStart,
                         bool causal, int tile, int height, int width, float *inverseSum, int batchRows=0,
@@ -575,6 +577,9 @@ Runtime::Runtime(int device, DType type, Numerics numerics):device_(device),dtyp
     int major = 0;
     check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
     require(major >= 7, "CUDA compute capability 7.0 or newer required");
+    int minor = 0;
+    check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+    halfPrefill_ = major > 7 || minor >= 5;
 #ifndef FASTDIT_TEST_LEGACY
     nativeBfloat16_ = major >= 8;
 #endif
@@ -1059,7 +1064,7 @@ Tensor Runtime::attentionScaled(const Tensor &q,const Tensor &k,const Tensor &v,
     require(std::isfinite(scoreScale) && (q.isFloat32() || scoreScale==1.f/std::sqrt(float(dim))),"custom attention scale requires FP32");
     if(!nativeBfloat16_ && !q.isFloat32()) {
         legacyAttention(static_cast<cublasHandle_t>(blas_),q,k,v,out,heads,kvHeads,chunk,scoreScale,
-                        mask,causal,tile,height,width);
+                        mask,causal,tile,height,width,halfPrefill_);
         return out;
     }
     chunk=std::min(chunk,q.rows);
