@@ -129,6 +129,9 @@ struct MemoryPool {
     ~MemoryPool() {
         int previous=device;cudaGetDevice(&previous);cudaSetDevice(device);
         if(cachedBytes) {cudaDeviceSynchronize();clearCache();}
+        // A peer mapping can still be live while the last cudaFreeAsync is
+        // pending. Drain its stream before destroying the pool (not per op).
+        else if(!peerDevices.empty()) cudaStreamSynchronize(cudaStreamPerThread);
         cudaMemPoolDestroy(handle);cudaSetDevice(previous);
     }
 };
