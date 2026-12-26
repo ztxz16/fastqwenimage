@@ -27,6 +27,9 @@ public:
     // Consume activation-precision partials. Small BF16 TP2 tensors use an
     // out-of-place peer reduction; other layouts use NCCL in place.
     Tensor sumActivation(Tensor partial, int rank);
+    // Both ranks enqueue their consumer on the per-thread stream before
+    // releasing either input. False means the caller must use a collective.
+    bool withPeer(const Tensor &local, int rank, const std::function<void(const Tensor &)> &consume);
     // Shared scalar/range calibration for partitioned activation quantization.
     void maximum(Tensor &, int rank);
     // INT8 row projections reduce signed INT32 storage before applying the

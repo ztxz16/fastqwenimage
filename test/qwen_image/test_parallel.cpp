@@ -96,6 +96,31 @@ static void sharedScale(Runtime &rt, bool fp8) {
 #ifdef FASTLLM_QWEN_TEST_NCCL
 static void bf16Reduction() {
     fastllm::nomas::ParallelGroup group({0,1});
+    // The fused path must round the BF16 sum before applying the gate.
+    // Cover the separate prefix gate, both residual sites and the 32 MiB
+    // payload used by 1024x1024 images.
+    group.run([&](int rank) {
+        Runtime rt(rank);
+        auto values = [&](int rows, int cols, unsigned seed) {
+            std::vector<float> data(size_t(rows) * cols);
+            for (auto &v : data) {
+                seed = seed * 1664525u + 1013904223u;
+                v = (int(seed >> 8) - 8388608) * (1.f / 4194304);
+            }
+            return rt.upload(data.data(), rows, cols);
+        };
+        for (int rows : {17, 4096}) {
+            auto x = values(rows, 4096, 11);
+            auto m = values(2, 4 * 4096, 21);
+            auto a = values(rows, 4096, 53 + rank);
+            auto sum = group.sumActivation(values(rows, 4096, 53 + rank), rank);
+            for (int offset : {1, 3}) {
+                auto expected = rt.gatedAdd(x, sum, m, 7, offset);
+                auto actual = rt.gatedSum(x, a, m, 7, offset, {&group, rank});
+                require(rt.download(actual) == rt.download(expected), "peer gated residual changed rounding");
+            }
+        }
+    });
     // Odd counts and differently aligned views must make the same collective
     // choice on both ranks. Include either side of the peer-reduction limit.
     for(int count : {1,7,8,137,4096*1024,4096*1025}) {

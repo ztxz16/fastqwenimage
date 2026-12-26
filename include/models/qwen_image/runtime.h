@@ -37,6 +37,8 @@ class Runtime : public nomas::Runtime {
     Tensor siluMultiply(const Tensor &gate, const Tensor &up);
     Tensor siluMultiply(const Tensor &packed, bool gateFirst);
     Tensor gatedAdd(const Tensor &, const Tensor &, const Tensor &mod, int firstTarget, int offset);
+    Tensor gatedSum(const Tensor &, Tensor partial, const Tensor &mod, int firstTarget, int offset,
+                    const nomas::ParallelContext &);
     Tensor conv2d(const Tensor &, const Tensor &weight, const Tensor *bias, int height, int width, int kernel,
                   int stride = 1, int pad = 0, int padEnd = 0);
     Tensor packConvWeight(const Tensor &, int channels);
@@ -101,7 +103,8 @@ class DiT {
     };
     std::unordered_map<std::string, Projection> projections_;
     Tensor linear(const Tensor &, const std::string &prefix, Tensor *output = nullptr);
-    Tensor rowLinear(const Tensor &, const std::string &);
+    Tensor rowResidual(const Tensor &x, const Tensor &input, const std::string &prefix,
+                       const Tensor &modulation, int firstTarget, int offset);
     Tensor packedLinear(const Tensor &, const std::vector<std::string> &prefixes);
 };
 

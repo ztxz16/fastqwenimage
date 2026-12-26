@@ -299,6 +299,14 @@ void ParallelGroup::sum(Tensor &x,int rank) {
     check(ncclAllReduce(x.data,x.data,x.size(),type(x.dtype),ncclSum,i.comms[rank],cudaStreamPerThread));
     i.boundary(rank,NcclSubmitRendezvous::After,x,1);
 }
+bool ParallelGroup::withPeer(const Tensor &local,int rank,const std::function<void(const Tensor &)> &consume) {
+    auto &i=*impl_;
+    if(size()!=2 || !i.peerAvailable) return false;
+    i.beginPeer(local,rank,20);
+    consume(i.peerInputs[1-rank]);
+    i.endPeer(local,rank,20);
+    return true;
+}
 Tensor ParallelGroup::sumActivation(Tensor x,int rank) {
     auto &i=*impl_;
     if(size()==2 && i.peerAvailable && x.dtype==DType::BF16 && x.bytes()>0 && x.bytes()<=(8u<<20)) {
@@ -597,6 +605,7 @@ Tensor ParallelGroup::gatherColumns(const Tensor &x,int,int,bool) { return x; }
 void ParallelGroup::sum(Tensor &,int) {}
 void ParallelGroup::maximum(Tensor &,int) {}
 Tensor ParallelGroup::sumActivation(Tensor x,int) {return x;}
+bool ParallelGroup::withPeer(const Tensor &,int,const std::function<void(const Tensor &)> &) {return false;}
 void ParallelGroup::sumScaledInt32(const Tensor &,const Tensor &,const Tensor &,Tensor &,int) {
     throw std::runtime_error("scaled parallel reduction requires NCCL");
 }

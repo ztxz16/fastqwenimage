@@ -253,9 +253,9 @@ __global__ void siluProductKernel(const T *gate, const T *up, T *out, size_t n, 
         reinterpret_cast<Values<T, Pack> *>(out)[p] = result;
     }
 }
-template<class T, int Pack>
+template<class T, int Pack, bool Reduce = false>
 __global__ void modulationKernel(const T *x, const T *y, const T *m, T *out, size_t n, int c,
-                                 int mc, int rows, int first, int offset) {
+                                 int mc, int rows, int first, int offset, const T *peer = nullptr) {
     for (size_t p = size_t(blockIdx.x) * 256 + threadIdx.x; p < n / Pack; p += size_t(gridDim.x) * 256) {
         size_t i = p * Pack;
         int r = rows == 1 ? 0 : (int(i / c) < first ? 1 : 0);
@@ -264,6 +264,12 @@ __global__ void modulationKernel(const T *x, const T *y, const T *m, T *out, siz
         Values<T, Pack> yv{}, result;
         if (y)
             yv = reinterpret_cast<const Values<T, Pack> *>(y)[p];
+        if constexpr (Reduce) {
+            auto other = reinterpret_cast<const Values<T, Pack> *>(peer)[p];
+#pragma unroll
+            for (int j = 0; j < Pack; ++j)
+                yv.v[j] = T(float(yv.v[j]) + float(other.v[j]));
+        }
 #pragma unroll
         for (int j = 0; j < Pack; ++j) {
             float v = float(mv.v[j]);
@@ -437,6 +443,29 @@ void Runtime::eulerStep(Tensor &latent, const Tensor &noise, float dt) {
     });
     check(cudaGetLastError());
 }
+Tensor Runtime::gatedSum(const Tensor &x, Tensor partial, const Tensor &m, int first, int offset,
+                         const nomas::ParallelContext &context) {
+    if (context.size() == 1) return gatedAdd(x, partial, m, first, offset);
+    // Each rank already needs the reduced activation for its gated residual.
+    // Round the sum to BF16 exactly as in the standalone collective, but avoid
+    // writing and rereading a 32 MiB intermediate at 1024x1024.
+    if (context.size() == 2 && x.dtype == nomas::DType::BF16 && partial.bytes() <= (64u << 20) &&
+        x.cols == 4096 && partial.cols == x.cols && partial.rows == x.rows && partial.dtype == x.dtype &&
+        m.dtype == x.dtype && m.cols == 4 * x.cols && (m.rows == 1 || m.rows == 2) &&
+        (offset == 1 || offset == 3)) {
+        Tensor out(x.rows, x.cols, x.dtype);
+        bool done = context.group->withPeer(partial, context.rank, [&](const Tensor &peer) {
+            modulationKernel<B, 8, true><<<grid(x.size() / 8), 256, 0, cudaStreamPerThread>>>(
+                ptr<B>(x), ptr<B>(partial), ptr<B>(m), ptr<B>(out), x.size(), x.cols, m.cols, m.rows,
+                first, offset, ptr<B>(peer));
+            check(cudaGetLastError());
+        });
+        if (done) return out;
+    }
+    auto y = context.group->sumActivation(std::move(partial), context.rank);
+    return gatedAdd(x, y, m, first, offset);
+}
+
 Tensor Runtime::gatedAdd(const Tensor &x, const Tensor &y, const Tensor &m, int first, int offset) {
     if (x.rows != y.rows || x.cols != y.cols || x.dtype != y.dtype || m.dtype != x.dtype ||
         m.cols < (offset + 1) * x.cols || (m.rows != 1 && m.rows != 2))

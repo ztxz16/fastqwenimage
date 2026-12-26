@@ -132,20 +132,23 @@ Tensor DiT::linear(const Tensor &x, const std::string &prefix, Tensor *output) {
         return quantized_->linear(x, {prefix}, output);
     return weights_->linear(x, prefix, false, output);
 }
-Tensor DiT::rowLinear(const Tensor &x, const std::string &prefix) {
-    if (parallel_.size() == 1) return linear(x, prefix);
-    if (!quantized_ || !quantized_->contains(prefix)) {
-        if (!x.isFloat32()) {
-            // Keep FP32 GEMM accumulation, then communicate BF16 partials.
-            auto context = parallel_;
-            context.rowReduction = nomas::RowReduction::Activation;
-            Tensor partial(x.rows, weights_->get(prefix + ".weight").rows, x.dtype);
-            context.rowPartial(rt_, *weights_, x, prefix, partial);
-            return context.group->sumActivation(std::move(partial), context.rank);
-        }
-        return parallel_.row(rt_, *weights_, x, prefix);
+Tensor DiT::rowResidual(const Tensor &x, const Tensor &input, const std::string &prefix,
+                        const Tensor &modulation, int firstTarget, int offset) {
+    Tensor y;
+    if (parallel_.size() == 1) {
+        y = linear(input, prefix);
+    } else if (quantized_ && quantized_->contains(prefix)) {
+        y = quantized_->row(input, prefix);
+    } else if (input.isFloat32()) {
+        y = parallel_.row(rt_, *weights_, input, prefix);
+    } else {
+        auto context = parallel_;
+        context.rowReduction = nomas::RowReduction::Activation;
+        Tensor partial(input.rows, weights_->get(prefix + ".weight").rows, input.dtype);
+        context.rowPartial(rt_, *weights_, input, prefix, partial);
+        return rt_.gatedSum(x, std::move(partial), modulation, firstTarget, offset, context);
     }
-    return quantized_->row(x, prefix);
+    return rt_.gatedAdd(x, y, modulation, firstTarget, offset);
 }
 void DiT::unload() {
     if (quantized_)
@@ -350,7 +353,7 @@ Tensor DiT::forward(const Tensor &latents, const Condition &cond, float timestep
             outputs.push_back(rt_.attention(q.rowSlice(prefix, target), k, v, heads));
             a = rt_.concat(outputs);
         }
-        x = rt_.gatedAdd(x, rowLinear(a, p + "attn.to_out.0"), modulation, cached ? 0 : prefix, 1);
+        x = rowResidual(x, a, p + "attn.to_out.0", modulation, cached ? 0 : prefix, 1);
         nx = rt_.normScale(x, modulation, cached ? 0 : prefix, 2);
         Tensor hidden;
         if (!rt_.isFloat32()) {
@@ -359,8 +362,7 @@ Tensor DiT::forward(const Tensor &latents, const Condition &cond, float timestep
             auto gate = linear(nx, p + "img_mlp.gate_layer");
             hidden = rt_.siluMultiply(gate, linear(nx, p + "img_mlp.proj"));
         }
-        auto mlp = rowLinear(hidden, p + "img_mlp.out");
-        x = rt_.gatedAdd(x, mlp, modulation, cached ? 0 : prefix, 3);
+        x = rowResidual(x, hidden, p + "img_mlp.out", modulation, cached ? 0 : prefix, 3);
     }
     auto scale = linear(rt_.activation(temb), "norm_out.linear");
     auto out = linear(rt_.normScale(x, scale, cached ? 0 : prefix, 0), "proj_out");
