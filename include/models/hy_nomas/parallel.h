@@ -13,6 +13,7 @@ public:
     ParallelGroup(const ParallelGroup &) = delete;
     ParallelGroup &operator=(const ParallelGroup &) = delete;
     int size() const;
+    bool overlapRowReduction() const;
     void run(const std::function<void(int)> &);
     Tensor broadcast(const Tensor &root, int rank);
     // Async gathers retain their buffers; wait() before consuming the result.

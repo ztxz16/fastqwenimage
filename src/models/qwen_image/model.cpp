@@ -145,6 +145,20 @@ Tensor DiT::rowResidual(const Tensor &x, const Tensor &input, const std::string 
         auto context = parallel_;
         context.rowReduction = nomas::RowReduction::Activation;
         Tensor partial(input.rows, weights_->get(prefix + ".weight").rows, input.dtype);
+        // On dual SM120, hide PCIe all-reduce behind the next GEMM. Keep the
+        // prefix pass intact: tiling the uneven tail changes cuBLAS rounding.
+        if (!firstTarget && input.dtype == nomas::DType::BF16 && input.rows == 4096 &&
+            partial.cols == 4096 && (input.cols == 2048 || input.cols == 6144) &&
+            context.group->overlapRowReduction()) {
+            constexpr int tile = 1024;
+            for (int i = 0; i < input.rows; i += tile) {
+                auto block = partial.rowSlice(i, tile);
+                context.rowPartial(rt_, *weights_, input.rowSlice(i, tile), prefix, block);
+                context.group->sumAsync(block, context.rank);
+            }
+            context.group->wait(context.rank);
+            return rt_.gatedAdd(x, partial, modulation, firstTarget, offset);
+        }
         context.rowPartial(rt_, *weights_, input, prefix, partial);
         return rt_.gatedSum(x, std::move(partial), modulation, firstTarget, offset, context);
     }

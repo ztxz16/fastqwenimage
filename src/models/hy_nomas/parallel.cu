@@ -134,6 +134,7 @@ struct ParallelGroup::Impl {
     struct PeerReduction {cudaEvent_t ready=nullptr,done=nullptr;};
     std::vector<PeerReduction> peerReduction;
     bool peerAvailable = false;
+    bool overlapRows = false;
     Communication &beginCommunication(int rank) {
         auto &c=communication[rank];
         if(!c.stream) {
@@ -161,6 +162,16 @@ struct ParallelGroup::Impl {
         for (int from : d) for (int to : d) if (from != to) {
             int access = 0; check(cudaDeviceCanAccessPeer(&access, from, to));
             peerAvailable = peerAvailable && access;
+        }
+        // Choose once for the whole group. Rank-local decisions on mixed
+        // devices could submit a different number of collectives.
+        overlapRows = d.size() == 2 && peerAvailable;
+        if (overlapRows) {
+            for (int device : d) {
+                cudaDeviceProp prop{};
+                check(cudaGetDeviceProperties(&prop, device));
+                overlapRows = overlapRows && prop.major == 12 && prop.minor == 0;
+            }
         }
         initialize();
     }
@@ -250,6 +261,7 @@ struct ParallelGroup::Impl {
 ParallelGroup::ParallelGroup(const std::vector<int> &d):impl_(new Impl(d)) {}
 ParallelGroup::~ParallelGroup()=default;
 int ParallelGroup::size() const { return impl_->devices.size(); }
+bool ParallelGroup::overlapRowReduction() const { return impl_->overlapRows; }
 void ParallelGroup::run(const std::function<void(int)> &task) {
     auto &i=*impl_;
     if(i.failed) i.initialize();
@@ -597,6 +609,7 @@ ParallelGroup::ParallelGroup(const std::vector<int> &devices):impl_(new Impl) {
 }
 ParallelGroup::~ParallelGroup()=default;
 int ParallelGroup::size() const { return 1; }
+bool ParallelGroup::overlapRowReduction() const { return false; }
 void ParallelGroup::run(const std::function<void(int)> &task) {
     check(cudaSetDevice(impl_->device)); task(0); check(cudaStreamSynchronize(cudaStreamPerThread));
 }
