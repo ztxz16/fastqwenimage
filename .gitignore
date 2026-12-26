@@ -1,0 +1,13 @@
+/build*/
+/dist*/
+/out*/
+/CMakeUserPresets.json
+/compile_commands.json
+__pycache__/
+*.pyc
+*.safetensors
+*.gguf
+*.key
+*.log
+/fastqwenimage-output/
+*.mp4

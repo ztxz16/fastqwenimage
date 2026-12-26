@@ -1,0 +1,15 @@
+FastQwenImage
+Derived from FastLLM by ztxz16 and contributors, Apache License 2.0.
+https://github.com/ztxz16/fastllm/tree/78e13179c21f34b5a4fd8f0cefb5c4a0bf692ef9
+
+This distribution extracts Qwen-Image-2.1, the continuous tensor runtime, image codecs,
+quantized weight readers and selected CUDA operators. Changes include an independent
+build, FastPlugin support, key-file authentication and relocatable server assets.
+Model weights, tokenizer assets and third-party model terms are not distributed.
+
+FlashInfer (Apache-2.0) is included in third_party/flashinfer.
+json11 (MIT, Dropbox) carries the notice in third_party/json11/json11.hpp.
+cpp-httplib (MIT, Yuji Hirose) is in third_party/httplib/httplib.h.
+The optional GGUF MMQ path includes FastLLM's GGML-derived declarations and
+CUDA code from llama.cpp and ik_llama.cpp. See the source notices and
+THIRD_PARTY.txt. The CUTLASS snapshot is in third_party/cutlass. See LICENSE.txt there.
