@@ -1,0 +1,2 @@
+#pragma once
+inline constexpr char pluginManifest[] = R"plugin(@plugin_json@)plugin";
