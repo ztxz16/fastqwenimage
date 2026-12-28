@@ -462,6 +462,14 @@ Tensor Runtime::gatedSum(const Tensor &x, Tensor partial, const Tensor &m, int f
         });
         if (done) return out;
     }
+    // The collective may reduce in place. Keep caller-owned partials intact
+    // when the fused peer kernel is unavailable.
+    if (partial.storage.use_count() > 1) {
+        Tensor copy(partial.rows, partial.cols, partial.dtype);
+        check(cudaMemcpyAsync(copy.data, partial.data, partial.bytes(), cudaMemcpyDeviceToDevice,
+                              cudaStreamPerThread));
+        partial = std::move(copy);
+    }
     auto y = context.group->sumActivation(std::move(partial), context.rank);
     return gatedAdd(x, y, m, first, offset);
 }
