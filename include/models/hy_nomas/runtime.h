@@ -58,8 +58,8 @@ struct Tensor {
 
 // Grant peer access to this native tensor's allocation pool. Pool permissions
 // are independent of cudaDeviceEnablePeerAccess; views retain the same owner.
-// Only the explicitly supplied, peer-capable devices are mapped.
-void enableTensorPeerAccess(const Tensor &, const std::vector<int> &devices);
+// False means at least one requested device cannot use the allocation.
+bool enableTensorPeerAccess(const Tensor &, const std::vector<int> &devices);
 
 struct RopeTable { Tensor cos, sin; };
 

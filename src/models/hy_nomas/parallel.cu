@@ -134,6 +134,9 @@ struct ParallelGroup::Impl {
     struct PeerReduction {cudaEvent_t ready=nullptr,done=nullptr;};
     std::vector<PeerReduction> peerReduction;
     bool peerAvailable = false;
+    // A topology probe does not guarantee permission on a particular pool.
+    // Publish failures before the rendezvous, never branch on a local failure.
+    std::atomic<bool> mappingFailed{false};
     bool overlapRows = false;
     Communication &beginCommunication(int rank) {
         auto &c=communication[rank];
@@ -240,15 +243,23 @@ struct ParallelGroup::Impl {
         if(!rendezvous->Wait(rank,phase,int(x.size()),operation*16+int(type(x.dtype))))
             throw std::runtime_error(rendezvous->Error());
     }
-    void beginPeer(const Tensor &x,int rank,int operation) {
-        enableTensorPeerAccess(x,devices);
+    bool beginPeer(const Tensor &x,int rank,int operation,const Tensor *output=nullptr) {
+        if(!mappingFailed && (!enableTensorPeerAccess(x,devices) ||
+                             (output && !enableTensorPeerAccess(*output,devices))))
+            mappingFailed=true;
         auto &events=peerReduction[rank];
         if(!events.ready)check(cudaEventCreateWithFlags(&events.ready,cudaEventDisableTiming));
         if(!events.done)check(cudaEventCreateWithFlags(&events.done,cudaEventDisableTiming));
         peerInputs[rank]=x;
         check(cudaEventRecord(events.ready,cudaStreamPerThread));
         boundary(rank,NcclSubmitRendezvous::Before,x,operation);
+        if(mappingFailed) {
+            peerInputs[rank]={};
+            boundary(rank,NcclSubmitRendezvous::After,x,operation);
+            return false;
+        }
         check(cudaStreamWaitEvent(cudaStreamPerThread,peerReduction[1-rank].ready,0));
+        return true;
     }
     void endPeer(const Tensor &x,int rank,int operation) {
         check(cudaEventRecord(peerReduction[rank].done,cudaStreamPerThread));
@@ -314,16 +325,16 @@ void ParallelGroup::sum(Tensor &x,int rank) {
 bool ParallelGroup::withPeer(const Tensor &local,int rank,const std::function<void(const Tensor &)> &consume) {
     auto &i=*impl_;
     if(size()!=2 || !i.peerAvailable) return false;
-    i.beginPeer(local,rank,20);
+    if(!i.beginPeer(local,rank,20)) return false;
     consume(i.peerInputs[1-rank]);
     i.endPeer(local,rank,20);
     return true;
 }
 Tensor ParallelGroup::sumActivation(Tensor x,int rank) {
     auto &i=*impl_;
-    if(size()==2 && i.peerAvailable && x.dtype==DType::BF16 && x.bytes()>0 && x.bytes()<=(8u<<20)) {
+    if(size()==2 && i.peerAvailable && x.dtype==DType::BF16 && x.bytes()>0 && x.bytes()<=(8u<<20) &&
+       i.beginPeer(x,rank,17)) {
         Tensor result(x.rows,x.cols,x.dtype);
-        i.beginPeer(x,rank,17);
         const auto *a=i.peerInputs[0].data,*b=i.peerInputs[1].data;
         if(x.bytes()%16==0 && reinterpret_cast<uintptr_t>(a)%16==0 && reinterpret_cast<uintptr_t>(b)%16==0) {
             const size_t count=x.bytes()/16;
@@ -391,12 +402,12 @@ void ParallelGroup::sumScaledInt32(const Tensor &partial,const Tensor &xs,const 
        xs.storage==output.storage || ws.storage==output.storage)
         throw std::invalid_argument("invalid scaled parallel reduction");
     auto &i=*impl_;
-    if(size()==2 && i.peerAvailable && partial.size()>0) {
+    const bool split=partial.bytes()>=(1u<<20) && partial.size()%2==0 && !output.isFloat32();
+    if(size()==2 && i.peerAvailable && partial.size()>0 &&
+       i.beginPeer(partial,rank,18,split?&output:nullptr)) {
         // Small outputs need one fused peer pass. Large outputs sum disjoint
         // integer halves, then exchange rounded halves to reduce PCIe traffic.
-        const bool split=partial.bytes()>=(1u<<20) && partial.size()%2==0 && !output.isFloat32();
         const size_t count=split?partial.size()/2:partial.size(),offset=split?size_t(rank)*count:0;
-        i.beginPeer(partial,rank,18);
         const auto *a=i.peerInputs[0].data,*b=i.peerInputs[1].data;
         const bool vectorized=partial.cols%4==0 && count%4==0 && offset%4==0 &&
             reinterpret_cast<uintptr_t>(a)%16==0 && reinterpret_cast<uintptr_t>(b)%16==0 &&
@@ -418,7 +429,8 @@ void ParallelGroup::sumScaledInt32(const Tensor &partial,const Tensor &xs,const 
         check(cudaGetLastError());
         i.endPeer(partial,rank,18);
         if(split) {
-            i.beginPeer(output,rank,19);
+            // Both input and output pools were mapped before either half was written.
+            if(!i.beginPeer(output,rank,19)) throw std::runtime_error("lost output pool access");
             const size_t bytes=output.bytes()/2,peerOffset=size_t(1-rank)*bytes;
             check(cudaMemcpyPeerAsync((uint8_t *)output.data+peerOffset,i.devices[rank],
                 (const uint8_t *)i.peerInputs[1-rank].data+peerOffset,i.devices[1-rank],bytes,cudaStreamPerThread));
@@ -518,7 +530,12 @@ void ParallelGroup::gatherChunks(const Tensor &x, int chunks, int rank,
         for (int g = 0; g < chunks; ++g) consume(g, x.rowSlice(g * rows, rows));
         return;
     }
-    if (!i.peerAvailable) {
+    if (i.peerAvailable) {
+        if (!i.mappingFailed && !enableTensorPeerAccess(x, i.devices)) i.mappingFailed=true;
+        i.boundary(rank,NcclSubmitRendezvous::Before,x,21);
+        i.boundary(rank,NcclSubmitRendezvous::After,x,21);
+    }
+    if (!i.peerAvailable || i.mappingFailed) {
         auto gather = [&](int g) {
             auto part = x.rowSlice((inPlace ? g * size() + rank : g) * rows, rows);
             if (part.size() > INT_MAX) throw std::invalid_argument("peer gather chunk too large");
@@ -538,7 +555,6 @@ void ParallelGroup::gatherChunks(const Tensor &x, int chunks, int rank,
         return;
     }
     std::vector<Tensor> output;
-    enableTensorPeerAccess(x, i.devices);
     for (int g = 0; g < chunks; ++g)
         output.push_back(inPlace ? x.rowSlice(g * rows * size(), rows * size()) : Tensor(rows * size(), x.cols, x.dtype));
     auto &events = i.chunkDone[rank];
@@ -586,11 +602,24 @@ std::vector<Tensor> ParallelGroup::mapToRoot(size_t count,const std::function<Te
             int rank=j%size();
             if(rank==0) result[j]=local[j];
             else {
-                enableTensorPeerAccess(local[j], {impl_->devices[0]});
                 result[j]=Tensor(local[j].rows,local[j].cols,local[j].dtype);
-                enableTensorPeerAccess(result[j], {impl_->devices[rank]});
-                check(cudaMemcpyPeerAsync(result[j].data,impl_->devices[0],local[j].data,
-                                          impl_->devices[rank],local[j].bytes(),cudaStreamPerThread));
+                if(enableTensorPeerAccess(local[j], {impl_->devices[0]}) &&
+                   enableTensorPeerAccess(result[j], {impl_->devices[rank]})) {
+                    check(cudaMemcpyPeerAsync(result[j].data,impl_->devices[0],local[j].data,
+                                              impl_->devices[rank],local[j].bytes(),cudaStreamPerThread));
+                } else {
+                    // run() has drained the workers. Bound host staging for large images.
+                    const size_t bytes=local[j].bytes();
+                    std::vector<uint8_t> buffer(std::min<size_t>(bytes,8u<<20));
+                    for(size_t pos=0;pos<bytes;pos+=buffer.size()) {
+                        const size_t n=std::min(buffer.size(),bytes-pos);
+                        check(cudaSetDevice(impl_->devices[rank]));
+                        auto rc=cudaMemcpy(buffer.data(),(uint8_t *)local[j].data+pos,n,cudaMemcpyDeviceToHost);
+                        check(cudaSetDevice(impl_->devices[0]));
+                        check(rc);
+                        check(cudaMemcpy((uint8_t *)result[j].data+pos,buffer.data(),n,cudaMemcpyHostToDevice));
+                    }
+                }
             }
         }
         check(cudaStreamSynchronize(cudaStreamPerThread));

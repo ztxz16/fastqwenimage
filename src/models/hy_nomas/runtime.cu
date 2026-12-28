@@ -54,19 +54,26 @@ struct MemoryPool {
     std::mutex cacheMutex;
     std::mutex peerMutex;
     std::vector<int> peerDevices;
-    void enablePeers(const std::vector<int> &devices) {
+    bool enablePeers(const std::vector<int> &devices) {
         std::lock_guard<std::mutex> lock(peerMutex);
         for(int peer:devices) {
             if(peer==device || std::find(peerDevices.begin(),peerDevices.end(),peer)!=peerDevices.end()) continue;
             int access=0; check(cudaDeviceCanAccessPeer(&access,peer,device));
-            if(!access) continue;
+            if(!access) return false;
             cudaMemAccessDesc desc{};
             desc.location.type=cudaMemLocationTypeDevice;
             desc.location.id=peer;
             desc.flags=cudaMemAccessFlagsProtReadWrite;
-            check(cudaMemPoolSetAccess(handle,&desc,1));
+            auto rc=cudaMemPoolSetAccess(handle,&desc,1);
+            if(rc==cudaErrorPeerAccessUnsupported || rc==cudaErrorTooManyPeers ||
+               rc==cudaErrorNotSupported || rc==cudaErrorNotPermitted || rc==cudaErrorInvalidDevice) {
+                cudaGetLastError();
+                return false;
+            }
+            check(rc);
             peerDevices.push_back(peer);
         }
+        return true;
     }
     using FreeBlocks=std::map<size_t,std::vector<void *>>;
     std::unordered_map<uint64_t,FreeBlocks> freeBlocks;
@@ -500,8 +507,9 @@ template<class T> __global__ void textRopeKernel(const T *x,T *y,size_t n,int co
 }
 }
 
-void enableTensorPeerAccess(const Tensor &tensor,const std::vector<int> &devices) {
-    if(auto owner=std::get_deleter<TensorAllocation>(tensor.storage)) owner->pool->enablePeers(devices);
+bool enableTensorPeerAccess(const Tensor &tensor,const std::vector<int> &devices) {
+    auto owner=std::get_deleter<TensorAllocation>(tensor.storage);
+    return owner && owner->pool->enablePeers(devices);
 }
 
 TensorPool::TensorPool(int device,size_t cacheBytes,size_t maxBytes,bool reserve)
